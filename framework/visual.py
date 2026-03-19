@@ -29,6 +29,7 @@ class VisualMeta:
 class Colors:
     """Predefined colors."""
     BLUE = "#0000FF"
+    GREEN = "#00AA00"
     ORANGE = "#CC7000"
     RED = "#CC0000"
     PINK = "#FF1493"
