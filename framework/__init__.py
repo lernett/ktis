@@ -11,7 +11,7 @@ Core primitives:
 
 from .visual import Colors, LineStyle, ArrowCurve, VisualMeta
 from .primitives import (
-    DomainSet, Domain, Event, Morphism, Enumeration, Entity,
+    DomainSet, Domain, TypedDomain, Event, Morphism, Enumeration, Entity,
     identity, _get_simulator, _set_simulator
 )
 from .base import BaseSimulator, Equal, Equation
@@ -20,7 +20,7 @@ __all__ = [
     # Visual
     'Colors', 'LineStyle', 'ArrowCurve', 'VisualMeta',
     # Primitives
-    'DomainSet', 'Domain', 'Event', 'Morphism', 'Enumeration', 'Entity', 'identity',
+    'DomainSet', 'Domain', 'TypedDomain', 'Event', 'Morphism', 'Enumeration', 'Entity', 'identity',
     # Base
     'BaseSimulator', 'Equal', 'Equation',
 ]
