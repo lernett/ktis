@@ -52,6 +52,84 @@ def run_simulation(task_id: str, params: dict) -> dict:
 def run_custom_code(entities_code: str, init_code: str, checks_code: str, 
                     domain_size: int = 20) -> dict:
     """Execute custom code and return diagram data."""
+    import re
+    
+    # Transform init code: add 'self.' to variable names
+    def transform_init(code: str) -> str:
+        # First pass: find all assigned variable names
+        assigned_vars = set()
+        for line in code.split('\n'):
+            stripped = line.strip()
+            if stripped.startswith('#') or not stripped:
+                continue
+            # Match: NAME = ... (but not NAME.attr = ...)
+            match = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)', stripped)
+            if match:
+                name = match.group(1)
+                if name not in ('_', 'self'):
+                    assigned_vars.add(name)
+        
+        all_vars = assigned_vars | {'A', 'B', 'f'}
+        
+        # Second pass: transform code
+        # Track open parentheses to detect continuation lines
+        lines = []
+        paren_depth = 0
+        
+        for line in code.split('\n'):
+            stripped = line.lstrip()
+            indent = line[:len(line) - len(stripped)]
+            
+            if not stripped or stripped.startswith('#'):
+                lines.append(line)
+                continue
+            
+            # Check if this is a continuation line (inside unclosed parentheses from previous line)
+            is_continuation = paren_depth > 0
+            
+            # Only transform assignments at line start if not a continuation
+            if not is_continuation:
+                # Check if line is an assignment: VAR = ...
+                assign_match = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)', stripped)
+                if assign_match:
+                    var_name = assign_match.group(1)
+                    if var_name in assigned_vars:
+                        stripped = 'self.' + stripped
+                
+                # Check if line is attribute assignment: VAR.attr = ...
+                attr_match = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)\.', stripped)
+                if attr_match and not stripped.startswith('self.'):
+                    var_name = attr_match.group(1)
+                    if var_name in all_vars:
+                        stripped = 'self.' + stripped
+            
+            # Replace variable references, skipping keyword arguments
+            # For continuation lines, we're inside function args - everything with = is a kwarg
+            def replace_var(m):
+                before = m.string[:m.start()]
+                after = m.string[m.end():m.end()+10] if m.end() < len(m.string) else ''
+                # On continuation lines, treat any VAR= as keyword argument
+                if is_continuation and re.match(r'\s*=(?!=)', after):
+                    return m.group(0)
+                is_kwarg = bool(re.search(r'[(,]\s*$', before)) and re.match(r'\s*=(?!=)', after)
+                if is_kwarg:
+                    return m.group(0)
+                return 'self.' + m.group(0)
+            
+            for var in sorted(all_vars, key=len, reverse=True):
+                pattern = r'(?<!self\.)(?<![A-Za-z_])' + re.escape(var) + r'(?![A-Za-z0-9_])'
+                stripped = re.sub(pattern, replace_var, stripped)
+            
+            lines.append(indent + stripped)
+            
+            # Update paren depth AFTER processing for next line
+            paren_depth += stripped.count('(') - stripped.count(')')
+            paren_depth += stripped.count('[') - stripped.count(']')
+            paren_depth = max(0, paren_depth)  # Safety
+        
+        return '\n'.join(lines)
+    
+    transformed_init = transform_init(init_code)
     
     # Build the complete class code
     full_code = f'''
@@ -70,14 +148,25 @@ class CustomSimulator(BaseSimulator):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         
-{_indent(init_code, 8)}
+{_indent(transformed_init, 8)}
     
     def simulate(self, iterations=1):
         _all_ok = True
         
-{_indent(checks_code, 8)}
+        # Inject all simulator attributes into local namespace
+        _attrs = {{}}
+        for _name in dir(self):
+            if not _name.startswith('_'):
+                _attrs[_name] = getattr(self, _name)
+        _attrs['check'] = self.check
+        _attrs['self'] = self
+        _attrs['_all_ok'] = True
         
-        return _all_ok
+        exec(\"\"\"
+{checks_code}
+\"\"\", globals(), _attrs)
+        
+        return _attrs.get('_all_ok', True)
 
 # === Run ===
 _sim = CustomSimulator()
@@ -89,7 +178,6 @@ _diagram = _sim.get_diagram_data()
     sys.stdout = StringIO()
     
     try:
-        # Execute in isolated namespace
         namespace = {}
         exec(full_code, namespace)
         
@@ -99,15 +187,13 @@ _diagram = _sim.get_diagram_data()
             'success': namespace.get('_result', False),
             'output': output,
             'diagram': namespace.get('_diagram', {}),
-            'task_name': 'Custom Simulation',
-            'generated_code': full_code
+            'task_name': 'Custom Simulation'
         }
         
     except Exception as e:
         return {
             'error': str(e),
-            'traceback': traceback.format_exc(),
-            'generated_code': full_code
+            'traceback': traceback.format_exc()
         }
     finally:
         sys.stdout = old_stdout
@@ -123,68 +209,76 @@ def _indent(code: str, spaces: int) -> str:
 def generate_editor_html():
     """Generate the code editor HTML page."""
     
-    # Задача о быстром Смите (Fast Smith problem)
-    default_entities = '''# Человек с именем (номер) и статусом брака
+    # Presets
+    presets = {
+        'fast_smith': {
+            'name': 'Задача о быстром Смите',
+            'entities': '''# Человек с именем (номер) и статусом брака
 # T⁻ = Смиты (не в браке), T⁺ = Джонсы (в браке)
-Person = Entity('Person', id=int, married=False)'''
-    
-    default_init = '''# === Множества ===
+Person = Entity('Person', id=int, married=False)''',
+            'init': '''# === Множества ===
 # T — все люди
-self.T = Domain(Person)
-self.T_minus = self.T.with_property(married=False)  # T⁻ = Смиты
-self.T_plus = self.T.with_property(married=True)    # T⁺ = Джонсы
-self.T_plus.color = Colors.GREEN
-
-# C_f — эволюты (развитые множества)
-# (создаются автоматически при композиции с f)
+T = Domain(Person)
+T_minus = T.with_property(married=False)  # T⁻ = Смиты
+T_plus = T.with_property(married=True)    # T⁺ = Джонсы
+T_plus.color = Colors.GREEN
 
 # === Морфизмы ===
 # h: A → T — именование (пунктир)
-self.h = Morphism(self.A, self.T, meta=VisualMeta(line_style=LineStyle.DASHED))
+h = Morphism(A, T, meta=VisualMeta(line_style=LineStyle.DASHED))
 
 # s: A → T⁻ — "быть Смитом"
-self.s = Morphism(self.A, self.T_minus)
+s = Morphism(A, T_minus)
 
 # j: A → T⁺ — "быть Джонсом" 
-self.j = Morphism(self.A, self.T_plus, 
-                 meta=VisualMeta(curve=ArrowCurve.BEND_LEFT))
+j = Morphism(A, T_plus, meta=VisualMeta(curve=ArrowCurve.BEND_LEFT))
 
-# g: T → T⁺ — "вступить в брак" (стать Джонсом)
-self.g = Morphism(self.T, self.T_plus, meta=VisualMeta(color=Colors.GREEN))
+# g: T → T⁺ — "вступить в брак"
+g = Morphism(T, T_plus, meta=VisualMeta(color=Colors.GREEN))
 
-# not_g: T → T⁻ — "не вступать в брак" (остаться Смитом)
-self.not_g = Morphism(self.T, self.T_minus, 
-                     meta=VisualMeta(color=Colors.PINK))
+# not_g: T → T⁻ — "остаться холостым"
+not_g = Morphism(T, T_minus, meta=VisualMeta(color=Colors.PINK))
 
-# r: T⁻ → T⁺ — переход Смит → Джонс (вступление в брак)
-self.r = Morphism(self.T_minus, self.T_plus,
-                 meta=VisualMeta(color=Colors.RED, line_style=LineStyle.DASHED))'''
-    
-    default_checks = '''# === Композиции с эвольвентой f ===
-# s_f: B → C_f⁻
-s_f = self.s @ self.f
+# r: T⁻ → T⁺ — переход (вступление в брак)
+r = Morphism(T_minus, T_plus, meta=VisualMeta(color=Colors.RED, line_style=LineStyle.DASHED))''',
+            'checks': '''# Композиции с эвольвентой f
+s_f = s @ f
+j_f = j @ f
+r_s_f = r @ s @ f
 
-# j_f: B → C_f⁺  
-j_f = self.j @ self.f
+# Проверка соотношений
+# 1) r ∘ s_f = j_f — "стал вести себя как Джонс"
+cond1 = check(r_s_f, j_f)
 
-# r ∘ s_f: B → C_f⁺ (через переход)
-r_s_f = self.r @ self.s @ self.f
+# 2) not_g ∘ h = s — "ведёт себя как Смит"
+cond2 = check(not_g @ h, s)
 
-# === Проверка соотношений ===
-
-# 1) r ∘ s_f = j_f — "стал вести себя как j_f"
-#    (Смит, вступивший в брак, ведёт себя как Джонс)
-cond1 = self.check(r_s_f, j_f)
-
-# 2) not_g ∘ h = s — "ведёт себя как s"
-not_g_h = self.not_g @ self.h
-cond2 = self.check(not_g_h, self.s)
-
-# 3) g ∘ h = j — "ведёт себя как j"
-g_h = self.g @ self.h
-cond3 = self.check(g_h, self.j)
+# 3) g ∘ h = j — "ведёт себя как Джонс"
+cond3 = check(g @ h, j)
 
 _all_ok = cond1 and cond2 and cond3'''
+        },
+        'empty': {
+            'name': 'Пустой шаблон',
+            'entities': '''# Определите сущности
+# MyEntity = Entity('MyEntity', field=int, flag=False)''',
+            'init': '''# Множества (A, B, f доступны из базового класса)
+# X = Domain(MyEntity)
+# X_minus = X.with_property(flag=False)
+# X_plus = X.with_property(flag=True)
+
+# Морфизмы
+# m = Morphism(A, X)''',
+            'checks': '''# Композиции и проверки
+# comp = m1 @ m2 @ f
+# cond = check(left, right)
+_all_ok = True'''
+        }
+    }
+    
+    presets_json = json.dumps(presets, ensure_ascii=False)
+    
+    default_preset = 'fast_smith'
     
     return f'''<!DOCTYPE html>
 <html lang="en">
@@ -444,13 +538,29 @@ _all_ok = cond1 and cond2 and cond3'''
         .code-view.active {{
             display: block;
         }}
+        .preset-select {{
+            padding: 8px 12px;
+            background: rgba(255,255,255,0.05);
+            border: 1px solid rgba(255,255,255,0.2);
+            border-radius: 6px;
+            color: #fff;
+            font-size: 14px;
+            cursor: pointer;
+        }}
+        
+        .preset-select option {{
+            background: #1a1a2e;
+        }}
     </style>
 </head>
 <body>
     <div class="header">
-        <h1>ЗАДАЧА О БЫСТРОМ СМИТЕ</h1>
+        <h1>SIMULATOR IDE</h1>
         <div class="header-controls">
-            <label>Размер домена:</label>
+            <label>Пресет:</label>
+            <select id="presetSelect" class="preset-select" onchange="loadPreset()">
+            </select>
+            <label>Домен:</label>
             <input type="number" id="domainSize" value="20" min="5" max="100">
             <button class="btn" onclick="runCode()">▶ Симуляция</button>
         </div>
@@ -464,55 +574,52 @@ _all_ok = cond1 and cond2 and cond3'''
                     <span class="hint">Entity('Name', field=type, ...)</span>
                 </div>
                 <div class="editor-wrapper">
-                    <textarea id="entitiesCode">{default_entities}</textarea>
+                    <textarea id="entitiesCode"></textarea>
                 </div>
             </div>
             
             <div class="editor-section" style="flex: 2.5;">
                 <div class="section-header">
                     <span>Множества и морфизмы</span>
-                    <span class="hint">Domain, Morphism, Enumeration</span>
+                    <span class="hint">A, B, f — базовые; check() — проверка</span>
                 </div>
                 <div class="editor-wrapper">
-                    <textarea id="initCode">{default_init}</textarea>
+                    <textarea id="initCode"></textarea>
                 </div>
             </div>
             
             <div class="editor-section" style="flex: 1;">
                 <div class="section-header">
                     <span>Проверки</span>
-                    <span class="hint">self.check(left, right) — верификация</span>
+                    <span class="hint">check(left, right) — верификация</span>
                 </div>
                 <div class="editor-wrapper">
-                    <textarea id="checksCode">{default_checks}</textarea>
+                    <textarea id="checksCode"></textarea>
                 </div>
             </div>
         </div>
         
         <div class="diagram-panel">
-            <div class="tabs">
-                <div class="tab active" onclick="showTab('diagram')">Diagram</div>
-                <div class="tab" onclick="showTab('code')">Generated Code</div>
-            </div>
-            
-            <div id="cy" class="active">
+            <div id="cy">
                 <div class="placeholder" id="placeholder">
-                    <span>Click "Simulate" to run</span>
-                    <span class="hint">Edit code on the left, see the diagram here</span>
+                    <span>Нажмите "Симуляция" для запуска</span>
+                    <span class="hint">Редактируйте код слева, диаграмма появится здесь</span>
                 </div>
             </div>
             
-            <div id="codeView" class="code-view"></div>
             <div id="errorPanel" class="error-panel" style="display: none;"></div>
             
             <div class="status-bar" id="statusBar">
-                <span id="statusText">Ready</span>
+                <span id="statusText">Готово</span>
                 <div class="equations-inline" id="equationsInline"></div>
             </div>
         </div>
     </div>
     
     <script>
+        // Presets data
+        const presets = {presets_json};
+        
         // Initialize CodeMirror editors
         const entitiesEditor = CodeMirror.fromTextArea(document.getElementById('entitiesCode'), {{
             mode: 'python',
@@ -536,15 +643,28 @@ _all_ok = cond1 and cond2 and cond3'''
         }});
         
         let cy = null;
-        let currentTab = 'diagram';
         
-        function showTab(tab) {{
-            currentTab = tab;
-            document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-            document.querySelector(`.tab:nth-child(${{tab === 'diagram' ? 1 : 2}})`).classList.add('active');
-            
-            document.getElementById('cy').style.display = tab === 'diagram' ? 'block' : 'none';
-            document.getElementById('codeView').classList.toggle('active', tab === 'code');
+        // Initialize presets dropdown
+        function initPresets() {{
+            const select = document.getElementById('presetSelect');
+            for (const [id, preset] of Object.entries(presets)) {{
+                const option = document.createElement('option');
+                option.value = id;
+                option.textContent = preset.name;
+                select.appendChild(option);
+            }}
+            select.value = '{default_preset}';
+            loadPreset();
+        }}
+        
+        function loadPreset() {{
+            const presetId = document.getElementById('presetSelect').value;
+            const preset = presets[presetId];
+            if (preset) {{
+                entitiesEditor.setValue(preset.entities);
+                initEditor.setValue(preset.init);
+                checksEditor.setValue(preset.checks);
+            }}
         }}
         
         async function runCode() {{
@@ -558,7 +678,7 @@ _all_ok = cond1 and cond2 and cond3'''
             const errorPanel = document.getElementById('errorPanel');
             const placeholder = document.getElementById('placeholder');
             
-            statusText.textContent = 'Running...';
+            statusText.textContent = 'Выполняется...';
             statusBar.className = 'status-bar';
             errorPanel.style.display = 'none';
             
@@ -576,13 +696,10 @@ _all_ok = cond1 and cond2 and cond3'''
                 
                 const data = await response.json();
                 
-                // Show generated code
-                document.getElementById('codeView').textContent = data.generated_code || '';
-                
                 if (data.error) {{
                     errorPanel.textContent = data.traceback || data.error;
                     errorPanel.style.display = 'block';
-                    statusText.textContent = '✗ Error: ' + data.error;
+                    statusText.textContent = '✗ Ошибка: ' + data.error;
                     statusBar.className = 'status-bar error';
                     return;
                 }}
@@ -592,11 +709,11 @@ _all_ok = cond1 and cond2 and cond3'''
                 renderDiagram(data.diagram);
                 renderEquations(data.diagram.equations);
                 
-                statusText.textContent = data.success ? '✓ All equations verified' : '✗ Some equations failed';
+                statusText.textContent = data.success ? '✓ Все уравнения верифицированы' : '✗ Некоторые уравнения не выполнились';
                 statusBar.className = 'status-bar ' + (data.success ? 'success' : 'error');
                 
             }} catch (err) {{
-                statusText.textContent = '✗ Error: ' + err.message;
+                statusText.textContent = '✗ Ошибка: ' + err.message;
                 statusBar.className = 'status-bar error';
             }}
         }}
@@ -719,6 +836,9 @@ _all_ok = cond1 and cond2 and cond3'''
                 runCode();
             }}
         }});
+        
+        // Initialize on page load
+        initPresets();
     </script>
 </body>
 </html>'''
