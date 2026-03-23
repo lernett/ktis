@@ -1,0 +1,58 @@
+#
+# Systemd service file for Simulator IDE
+#
+# Installation:
+#   1. Copy this file to /etc/systemd/system/simulator.service
+#   2. Edit WorkingDirectory and User to match your setup
+#   3. Run: sudo systemctl daemon-reload
+#   4. Run: sudo systemctl enable simulator
+#   5. Run: sudo systemctl start simulator
+#
+# Management:
+#   sudo systemctl start simulator    # Start the service
+#   sudo systemctl stop simulator     # Stop the service
+#   sudo systemctl restart simulator  # Restart the service
+#   sudo systemctl status simulator   # Check status
+#   journalctl -u simulator -f        # View logs (follow mode)
+#   journalctl -u simulator --since "1 hour ago"  # Recent logs
+#
+
+[Unit]
+Description=Simulator IDE - Web-based modeling environment
+After=network.target
+
+[Service]
+Type=simple
+
+# === EDIT THESE VALUES ===
+User=www-data
+Group=www-data
+WorkingDirectory=/var/www/simulator
+# =========================
+
+ExecStart=/usr/bin/python3 webapp.py
+
+# Environment
+Environment="PORT=8080"
+Environment="HOST=0.0.0.0"
+Environment="NO_BROWSER=1"
+Environment="LOG_LEVEL=INFO"
+
+# Restart policy
+Restart=always
+RestartSec=5
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=simulator
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/www/simulator
+
+[Install]
+WantedBy=multi-user.target

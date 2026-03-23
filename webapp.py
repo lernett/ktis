@@ -7,6 +7,12 @@ Two modes:
 
 Launch:
     python webapp.py
+
+Environment variables:
+    PORT        — server port (default: 8080)
+    HOST        — server host (default: 0.0.0.0)
+    NO_BROWSER  — don't open browser on start (set to 1 for server mode)
+    LOG_LEVEL   — logging level: DEBUG, INFO, WARNING, ERROR (default: INFO)
 """
 import json
 import http.server
@@ -14,10 +20,25 @@ import socketserver
 import webbrowser
 import urllib.parse
 import traceback
+import logging
+import os
 from io import StringIO
+from datetime import datetime
 import sys
 
 from tasks import TASKS, get_task
+
+# Configure logging
+LOG_LEVEL = os.environ.get('LOG_LEVEL', 'INFO').upper()
+logging.basicConfig(
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
+    format='%(asctime)s [%(levelname)s] %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S',
+    handlers=[
+        logging.StreamHandler(sys.stdout)
+    ]
+)
+logger = logging.getLogger(__name__)
 
 
 def run_simulation(task_id: str, params: dict) -> dict:
@@ -191,6 +212,8 @@ _diagram = _sim.get_diagram_data()
         }
         
     except Exception as e:
+        logger.warning(f"Custom code execution failed: {e}")
+        logger.debug(traceback.format_exc())
         return {
             'error': str(e),
             'traceback': traceback.format_exc()
@@ -916,25 +939,48 @@ class SimulatorHandler(http.server.SimpleHTTPRequestHandler):
         self.wfile.write(json.dumps(data, ensure_ascii=False).encode('utf-8'))
     
     def log_message(self, format, *args):
-        pass
+        """Log HTTP requests."""
+        logger.debug(f"{self.address_string()} - {format % args}")
+    
+    def log_error(self, format, *args):
+        """Log HTTP errors."""
+        logger.error(f"{self.address_string()} - {format % args}")
+
+
+class ReuseAddrTCPServer(socketserver.TCPServer):
+    """TCP Server that allows address reuse (avoids 'Address already in use' errors)."""
+    allow_reuse_address = True
 
 
 def main():
-    PORT = 8080
+    HOST = os.environ.get('HOST', '0.0.0.0')
+    PORT = int(os.environ.get('PORT', 8080))
+    NO_BROWSER = os.environ.get('NO_BROWSER', '').lower() in ('1', 'true', 'yes')
     
-    with socketserver.TCPServer(("", PORT), SimulatorHandler) as httpd:
-        url = f"http://localhost:{PORT}/editor"
-        print(f"Server started: http://localhost:{PORT}")
-        print(f"  - Preset tasks: http://localhost:{PORT}/")
-        print(f"  - Code editor:  http://localhost:{PORT}/editor")
-        print("Press Ctrl+C to stop")
-        
-        webbrowser.open(url)
-        
-        try:
+    logger.info(f"Starting Simulator IDE server...")
+    logger.info(f"Host: {HOST}, Port: {PORT}")
+    
+    try:
+        with ReuseAddrTCPServer((HOST, PORT), SimulatorHandler) as httpd:
+            url = f"http://localhost:{PORT}/editor"
+            logger.info(f"Server started successfully")
+            logger.info(f"  Preset tasks: http://localhost:{PORT}/")
+            logger.info(f"  Code editor:  http://localhost:{PORT}/editor")
+            
+            if not NO_BROWSER:
+                try:
+                    webbrowser.open(url)
+                except Exception as e:
+                    logger.warning(f"Could not open browser: {e}")
+            
+            logger.info("Press Ctrl+C to stop")
             httpd.serve_forever()
-        except KeyboardInterrupt:
-            print("\nStopped")
+            
+    except KeyboardInterrupt:
+        logger.info("Received shutdown signal")
+    except Exception as e:
+        logger.exception(f"Server crashed: {e}")
+        raise
 
 
 if __name__ == "__main__":
